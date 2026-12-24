@@ -256,3 +256,153 @@ test("the end of buffering is reported once", async () => {
     assert.deepEqual(socket.sent.map((m) => m.eventName), ["BufferingChanged"]);
     assert.equal(socket.sent[0].payload.playerData.isBuffering, false);
 });
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const eventNames = (socket) => socket.sent.map((m) => m.eventName);
+
+test("waits until Spotify's player is ready before connecting", async () => {
+    ext = loadExtension({ ready: false });
+    await sleep(300);
+    assert.equal(ext.sockets.length, 0);
+
+    ext.player.ready = true;
+    await sleep(300);
+    ext.latestSocket().open();
+    assert.deepEqual(eventNames(ext.latestSocket()), ["InitialState"]);
+});
+
+test("authenticates even if notifications are not available yet", () => {
+    assert.deepEqual(eventNames(connected({ notifications: false })), ["InitialState"]);
+});
+
+test("reports the state of items without metadata", () => {
+    ext = loadExtension({ playerData: PLAYER_DATA });
+    ext.player.heart = undefined;
+    ext.player.volume = undefined;
+    ext.player.progress = -40;
+    ext.player.paused = true;
+    ext.latestSocket().open();
+
+    const { payload } = ext.latestSocket().sent[0];
+    assert.equal(payload.isHearted, false);
+    assert.equal(payload.volume, 0);
+    assert.equal(payload.progress, 0);
+    assert.equal(payload.playerData.positionAsOfTimestamp, 0);
+});
+
+test("a failing getter never breaks Spicetify's event dispatch", () => {
+    connected();
+    ext.player.ready = false;
+
+    for (const type of ["songchange", "onplaypause"]) {
+        for (const callback of ext.listeners[type]) assert.doesNotThrow(() => callback({}));
+    }
+});
+
+test("a seek is reported while paused", async () => {
+    const socket = connected();
+    ext.player.paused = true;
+    ext.listeners.onplaypause.forEach((callback) => callback());
+    socket.sent.length = 0;
+
+    ext.player.progress = 90000;
+    await sleep(300);
+
+    assert.deepEqual(eventNames(socket), ["SeekChanged"]);
+    assert.equal(socket.sent[0].payload.progress, 90000);
+});
+
+test("a seek is reported while playing, normal playback is not", async () => {
+    const socket = connected();
+    socket.sent.length = 0;
+
+    await sleep(1800);
+    assert.deepEqual(eventNames(socket), []);
+
+    ext.player.progress = 90000;
+    await sleep(300);
+    assert.deepEqual(eventNames(socket), ["SeekChanged"]);
+});
+
+test("Spotify's update event reports changes immediately", async () => {
+    const socket = connected();
+    socket.sent.length = 0;
+
+    ext.player.shuffle = true;
+    await ext.update();
+    ext.player.repeat = 2;
+    await ext.update();
+
+    // Two changes within a few milliseconds: not rate-limited like the polling.
+    assert.deepEqual(eventNames(socket), ["ShuffleChanged", "RepeatChanged"]);
+});
+
+test("TogglePlay answers with the new state", async () => {
+    const socket = connected();
+
+    await socket.receive({ requestName: "TogglePlay", requestId: "1", token: "secret" });
+    assert.equal(lastResponse(socket).payload.isPlaying, false);
+
+    ext.player.paused = true;
+    await socket.receive({ requestName: "TogglePlay", requestId: "2", token: "secret" });
+    assert.equal(lastResponse(socket).payload.isPlaying, true);
+});
+
+test("ForcePreviousSong answers after going back", async () => {
+    const socket = connected();
+    ext.player.progress = 60000;
+
+    await socket.receive({ requestName: "ForcePreviousSong", requestId: "1", token: "secret" });
+    assert.equal(lastResponse(socket), undefined);
+    await sleep(100);
+
+    assert.deepEqual(ext.calls.map((c) => c.name), ["PlayerAPI.seekTo", "back"]);
+    assert.equal(lastResponse(socket).success, true);
+
+    ext.player.seekError = "Not allowed";
+    await socket.receive({ requestName: "ForcePreviousSong", requestId: "2", token: "secret" });
+    assert.equal(lastResponse(socket).success, false);
+    assert.equal(lastResponse(socket).error, "Not allowed");
+});
+
+test("tells the user once that the server rejected the API key and backs off", async () => {
+    const socket = connected({ settings: { "spicetify-connect-api:reconnect_interval": "1000" } });
+    const errors = () => ext.notifications.filter((n) => n.isError);
+
+    socket.serverClose(1008);
+    assert.equal(errors().length, 1);
+    assert.match(errors()[0].text, /API key/);
+
+    await sleep(1100);
+    ext.latestSocket().open();
+    ext.latestSocket().serverClose(1008);
+    assert.equal(errors().length, 1, "not repeated for every retry");
+    await sleep(1100);
+    assert.equal(ext.sockets.length, 2, "a rejected connection does not reset the backoff");
+
+    // New settings are worth a new message.
+    ext.ui.menuCallback();
+    ext.findAll(ext.ui.modal, (n) => n.tagName === "button")[0].onclick();
+    ext.latestSocket().open();
+    ext.latestSocket().serverClose(1008);
+    assert.equal(errors().length, 2);
+});
+
+test("a lost connection does not blame the API key", () => {
+    connected().serverClose(1006);
+    assert.deepEqual(ext.notifications.filter((n) => n.isError), []);
+});
+
+test("every settings field has a label and a description", () => {
+    connected();
+    ext.ui.menuCallback();
+
+    const labels = ext.findAll(ext.ui.modal, (n) => n.tagName === "label");
+    const helps = ext.findAll(ext.ui.modal, (n) => n.tagName === "small");
+    const inputs = ext.findAll(ext.ui.modal, (n) => n.tagName === "input");
+    assert.equal(new Set(inputs.map((i) => i.id)).size, 3);
+    for (const input of inputs) {
+        assert.ok(labels.some((label) => label.htmlFor === input.id));
+        assert.ok(helps.some((help) => help.id === input.attributes["aria-describedby"]));
+    }
+});

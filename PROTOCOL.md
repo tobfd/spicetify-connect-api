@@ -16,7 +16,7 @@ This document describes the messages exchanged between the **spicetify-connect-a
 
 If an API key is configured, **every message in both directions carries it** in the `token` field.
 
-1. Right after connecting, the extension sends an `InitialState` event. Servers should treat the connection as authenticated only once this first message carries the correct token, and close it otherwise (spicetify-websocket uses close code `1008`).
+1. Right after connecting, the extension sends an `InitialState` event. Servers should treat the connection as authenticated only once this first message carries the correct token, and close it otherwise with close code `1008` (Policy Violation). The extension then tells the user that the API key was rejected and keeps retrying with increasing delays.
 2. The extension ignores requests with a wrong or missing token and answers them with an `unauthorized` error response **without** its own token, so the key is never sent to a server that does not know it.
 
 ## Requests (server → extension)
@@ -36,10 +36,10 @@ If an API key is configured, **every message in both directions carries it** in 
 |---|---|---|
 | `Ping` | – | `{ "message": "Pong", "timestamp": <ms> }` |
 | `Play` / `Pause` | – | `{ "isPlaying": <bool> }` |
-| `TogglePlay` | – | `{ "isPlaying": <bool> }` |
+| `TogglePlay` | – | `{ "isPlaying": <bool> }` (the new state) |
 | `NextSong` | – | `{}` |
 | `PreviousSong` / `Back` | – | `{}` (Spotify restarts the track if more than a few seconds have played) |
-| `ForcePreviousSong` / `ForceBack` | – | `{}` (always goes to the previous track) |
+| `ForcePreviousSong` / `ForceBack` | – | `{}` (always goes to the previous track; answered once that is done) |
 | `SetVolume` | `level`: number `0.0`–`1.0` | `{ "level": <number> }` |
 | `SetRepeat` | `mode`: `0` off, `1` all, `2` one | `{ "mode": <number> }` |
 | `SetShuffle` | `state`: boolean | `{ "state": <bool> }` |
@@ -87,7 +87,7 @@ Receivers should handle unknown codes like `command_failed`. Extensions before p
 | `InitialState` | Right after connecting. Also carries `protocolVersion` and `extensionVersion`. |
 | `SongChanged` | A different track starts. |
 | `PlayPauseChanged` | Playback is paused or resumed. |
-| `SeekChanged` | The position jumps (seek or scrubbing). |
+| `SeekChanged` | The position differs from what a receiver extrapolates from the last event by more than 1.5 s, e.g. after a seek. Also sent while paused. |
 | `VolumeChanged` | The volume changes (debounced). |
 | `RepeatChanged` / `ShuffleChanged` | The repeat mode or shuffle changes. |
 | `HeartChanged` | The current track is added to or removed from Liked Songs. |

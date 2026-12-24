@@ -27,6 +27,9 @@
         API_KEY: "spicetify-connect-api:api_key"
     };
 
+    // Close code of a server that did not accept our API key (RFC 6455).
+    const CLOSE_POLICY_VIOLATION = 1008;
+
     // Volume used when unmuting without a remembered volume (e.g. muted in Spotify).
     const DEFAULT_UNMUTE_VOLUME = 0.5;
 
@@ -38,6 +41,8 @@
         VOLUME_DEBOUNCE_MS: 150,
         VOLUME_CHECK_INTERVAL: 200,
         HEARTBEAT_INTERVAL: 30000,
+        // Smaller deviations from the expected position are normal while playing.
+        SEEK_THRESHOLD_MS: 1500,
         // Upcoming/previous tracks sent with each event. The full queue (50 tracks)
         // made every event about 128 KB.
         MAX_QUEUE_ITEMS: 5
@@ -64,10 +69,23 @@
     let volumeBeforeMute = null;
     let reconnectAttempts = 0;
     let notifyOnNextConnect = true;
+    let notifyOnRejection = true;
 
     // -------------------------------------------------------------------------
     // 2. SPICETIFY INITIALIZATION GUARD
     // -------------------------------------------------------------------------
+
+    // Spicetify.Player exists long before Spotify's own player and PlaybackAPI behind
+    // it. Until then its getters throw.
+    function isPlayerReady() {
+        try {
+            Spicetify.Player.getProgress();
+            Spicetify.Player.getVolume();
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
 
     if (
         !window.Spicetify ||
@@ -76,7 +94,8 @@
         !Spicetify.LocalStorage ||
         !Spicetify.Menu ||
         !Spicetify.React ||
-        !Spicetify.ReactDOM
+        !Spicetify.ReactDOM ||
+        !isPlayerReady()
     ) {
         setTimeout(SpicetifyWebSocketExtension, 200);
         return;
@@ -87,6 +106,32 @@
     // -------------------------------------------------------------------------
     // 3. HELPER FUNCTIONS
     // -------------------------------------------------------------------------
+
+    // Spicetify.showNotification is added late during startup and must never keep
+    // the connection from working.
+    function notify(message, isError = false) {
+        try {
+            Spicetify.showNotification(message, isError);
+        } catch (err) {
+            console.info("[Spicetify-WS] %s", message);
+        }
+    }
+
+    // Spicetify's getters read Spotify internals and throw when those are missing,
+    // e.g. getHeart() for items without metadata. An exception in an event handler
+    // would also keep other extensions from receiving the event.
+    function read(getterName, fallback) {
+        try {
+            return Spicetify.Player[getterName]() ?? fallback;
+        } catch (err) {
+            return fallback;
+        }
+    }
+
+    function readNumber(getterName) {
+        const value = read(getterName, 0);
+        return Number.isFinite(value) ? Math.max(0, value) : 0;
+    }
 
     function isWebSocketUrl(url) {
         try {
@@ -156,7 +201,7 @@
 
     function getFullPlayerState() {
         let playerData = null;
-        const currentProgress = Spicetify.Player.getProgress();
+        const currentProgress = readNumber("getProgress");
         const data = Spicetify.Player.data;
 
         if (data) {
@@ -172,12 +217,12 @@
 
         return {
             playerData,
-            isPlaying: Spicetify.Player.isPlaying(),
-            volume: Spicetify.Player.getVolume(),
-            isMuted: typeof Spicetify.Player.getMute === "function" ? Spicetify.Player.getMute() : false,
-            isHearted: typeof Spicetify.Player.getHeart === "function" ? Spicetify.Player.getHeart() : false,
-            shuffle: Spicetify.Player.getShuffle(),
-            repeat: Spicetify.Player.getRepeat(),
+            isPlaying: read("isPlaying", false),
+            volume: readNumber("getVolume"),
+            isMuted: read("getMute", false),
+            isHearted: read("getHeart", false),
+            shuffle: read("getShuffle", false),
+            repeat: read("getRepeat", 0),
             progress: currentProgress
         };
     }
@@ -257,18 +302,21 @@
         try {
             socket = new WebSocket(currentConfig.SERVER_URL);
 
+            const previousAttempts = reconnectAttempts;
+
             socket.onopen = () => {
                 console.log("[Spicetify-WS] WebSocket connection established!");
                 reconnectAttempts = 0;
                 startHeartbeat();
-                if (notifyOnNextConnect) {
-                    Spicetify.showNotification("Connect API: Server connected!");
-                    notifyOnNextConnect = false;
-                }
+                // Authenticates the connection, so it has to be the first message.
                 sendStateEvent("InitialState", {
                     protocolVersion: PROTOCOL_VERSION,
                     extensionVersion: APP_VERSION
                 });
+                if (notifyOnNextConnect) {
+                    notify("Connect API: Server connected!");
+                    notifyOnNextConnect = false;
+                }
             };
 
             socket.onmessage = (event) => {
@@ -281,9 +329,18 @@
             // fire "error" for a failed handshake. React to whichever comes first, once.
             const thisSocket = socket;
             let closeHandled = false;
-            const handleClosed = () => {
+            const handleClosed = (event) => {
                 if (closeHandled || socket !== thisSocket) return;
                 closeHandled = true;
+                if (event?.code === CLOSE_POLICY_VIOLATION) {
+                    // Retrying with the same key fails again, so keep backing off.
+                    reconnectAttempts = previousAttempts;
+                    console.warn("[Spicetify-WS] The server rejected the API key.");
+                    if (notifyOnRejection) {
+                        notify("Connect API: The server rejected the API key. Check it in the Connect API Settings.", true);
+                        notifyOnRejection = false;
+                    }
+                }
                 stopHeartbeat();
                 detachSocket();
                 scheduleReconnect();
@@ -327,6 +384,7 @@
         detachSocket();
         reconnectAttempts = 0;
         notifyOnNextConnect = true;
+        notifyOnRejection = true;
         connect();
     }
 
@@ -414,10 +472,13 @@
                     Spicetify.Player.pause();
                     sendResponse(requestId, true, { isPlaying: false });
                     break;
-                case "TogglePlay":
+                case "TogglePlay": {
+                    // The player state changes asynchronously, so read it before toggling.
+                    const isPlaying = !Spicetify.Player.isPlaying();
                     Spicetify.Player.togglePlay();
-                    sendResponse(requestId, true, { isPlaying: Spicetify.Player.isPlaying() });
+                    sendResponse(requestId, true, { isPlaying });
                     break;
+                }
                 case "NextSong":
                     Spicetify.Player.next();
                     sendResponse(requestId, true);
@@ -429,12 +490,12 @@
                     break;
                 case "ForcePreviousSong":
                 case "ForceBack":
+                    // Spotify only goes back near the start of a track, otherwise it restarts it.
                     if (Spicetify.Player.getProgress() > 2000) {
-                        Spicetify.Player.seek(0);
-                        setTimeout(() => Spicetify.Player.back(), 50);
-                    } else {
-                        Spicetify.Player.back();
+                        await seekTo(0);
+                        await new Promise((resolve) => setTimeout(resolve, 50));
                     }
+                    Spicetify.Player.back();
                     sendResponse(requestId, true);
                     break;
                 case "SetVolume": {
@@ -552,13 +613,9 @@
     let lastShuffle = null;
     let lastHeart = null;
     let lastBuffering = null;
-    let lastProgress = 0;
-    let lastProgressTime = Date.now();
+    let lastProgress = null;
+    let lastProgressTime = 0;
     let lastPollAt = 0;
-
-    function readHeart() {
-        return typeof Spicetify.Player.getHeart === "function" ? Spicetify.Player.getHeart() : null;
-    }
 
     function readBuffering() {
         const data = Spicetify.Player.data;
@@ -569,11 +626,13 @@
     // values are up to date. This avoids extra RepeatChanged/HeartChanged/...
     // events right after a song change.
     function syncPolledBaselines() {
-        lastVolume = Spicetify.Player.getVolume();
-        lastRepeat = Spicetify.Player.getRepeat();
-        lastShuffle = Spicetify.Player.getShuffle();
-        lastHeart = readHeart();
+        lastVolume = readNumber("getVolume");
+        lastRepeat = read("getRepeat", null);
+        lastShuffle = read("getShuffle", null);
+        lastHeart = read("getHeart", null);
         lastBuffering = readBuffering();
+        lastProgress = readNumber("getProgress");
+        lastProgressTime = Date.now();
         if (volumeDebounceTimer) {
             clearTimeout(volumeDebounceTimer);
             volumeDebounceTimer = null;
@@ -586,15 +645,18 @@
     }
 
     function pollPlayerState() {
-        if (!socket || socket.readyState !== WebSocket.OPEN) return;
         const now = Date.now();
         // Several tick sources may fire; the checks are idempotent, so just rate-limit.
         if (now - lastPollAt < DEFAULT_CONFIG.VOLUME_CHECK_INTERVAL / 2) return;
         lastPollAt = now;
+        checkPlayerState();
+    }
 
-        sendHeartbeatIfDue(now);
+    function checkPlayerState() {
+        if (!socket || socket.readyState !== WebSocket.OPEN) return;
+        sendHeartbeatIfDue(Date.now());
 
-        const currentVolume = Spicetify.Player.getVolume();
+        const currentVolume = readNumber("getVolume");
         if (lastVolume !== null && Math.abs(currentVolume - lastVolume) > 0.001) {
             lastVolume = currentVolume;
             if (volumeDebounceTimer) clearTimeout(volumeDebounceTimer);
@@ -606,21 +668,21 @@
             lastVolume = currentVolume;
         }
 
-        const currentRepeat = Spicetify.Player.getRepeat();
+        const currentRepeat = read("getRepeat", lastRepeat);
         if (lastRepeat !== null && currentRepeat !== lastRepeat) {
             sendStateEvent("RepeatChanged");
         } else if (lastRepeat === null) {
             lastRepeat = currentRepeat;
         }
 
-        const currentShuffle = Spicetify.Player.getShuffle();
+        const currentShuffle = read("getShuffle", lastShuffle);
         if (lastShuffle !== null && currentShuffle !== lastShuffle) {
             sendStateEvent("ShuffleChanged");
         } else if (lastShuffle === null) {
             lastShuffle = currentShuffle;
         }
 
-        const currentHeart = readHeart();
+        const currentHeart = read("getHeart", null);
         if (currentHeart !== null) {
             if (lastHeart !== null && currentHeart !== lastHeart) {
                 sendStateEvent("HeartChanged");
@@ -638,6 +700,16 @@
                 sendStateEvent("BufferingChanged");
             } else {
                 lastBuffering = currentBuffering;
+            }
+        }
+
+        // Receivers extrapolate the position from the last event. Report it when
+        // that is no longer correct, which also covers seeking while paused.
+        if (lastProgress !== null) {
+            const elapsed = read("isPlaying", false) ? Date.now() - lastProgressTime : 0;
+            const deviation = Math.abs(readNumber("getProgress") - (lastProgress + elapsed));
+            if (deviation > DEFAULT_CONFIG.SEEK_THRESHOLD_MS) {
+                sendStateEvent("SeekChanged");
             }
         }
     }
@@ -661,31 +733,20 @@
     }
 
     function setupEventListeners() {
-        Spicetify.Player.addEventListener("songchange", () => {
-            lastProgress = 0;
-            lastProgressTime = Date.now();
-            sendStateEvent("SongChanged");
-        });
+        Spicetify.Player.addEventListener("songchange", () => sendStateEvent("SongChanged"));
+        Spicetify.Player.addEventListener("onplaypause", () => sendStateEvent("PlayPauseChanged"));
 
-        Spicetify.Player.addEventListener("onplaypause", () => {
-            lastProgress = Spicetify.Player.getProgress();
-            lastProgressTime = Date.now();
-            sendStateEvent("PlayPauseChanged");
-        });
-
-        Spicetify.Player.addEventListener("onprogress", (event) => {
-            const currentProgress = typeof event?.data === "number" ? event.data : Spicetify.Player.getProgress();
-            const now = Date.now();
-            const timePassed = now - lastProgressTime;
-            const expectedProgress = Spicetify.Player.isPlaying() ? lastProgress + timePassed : lastProgress;
-
-            if (Math.abs(currentProgress - expectedProgress) > 1500) {
-                sendStateEvent("SeekChanged");
-            }
-
-            lastProgress = currentProgress;
-            lastProgressTime = now;
-        });
+        // Spotify's own event for every change except the volume. Spicetify derives
+        // the two events above from it. Being internal it may disappear, so polling
+        // stays the fallback. The check is deferred until all listeners have run,
+        // because Spicetify updates Player.data in one of them.
+        try {
+            Spicetify.Player.origin._events.addListener("update", () => {
+                Promise.resolve().then(checkPlayerState);
+            });
+        } catch (err) {
+            console.info("[Spicetify-WS] Player update event unavailable, using polling only.");
+        }
 
         startPolling();
     }
@@ -694,10 +755,13 @@
     // 7. UI SETTINGS INTEGRATION (PROFILE MENU)
     // -------------------------------------------------------------------------
 
-    function createField(labelText, input, helpText) {
+    function createField(id, labelText, input, helpText) {
         const group = document.createElement("div");
 
+        input.id = `spicetify-connect-api-${id}`;
+
         const label = document.createElement("label");
+        label.htmlFor = input.id;
         label.textContent = labelText;
         label.style.display = "block";
         label.style.marginBottom = "5px";
@@ -713,12 +777,12 @@
         group.appendChild(label);
         group.appendChild(input);
 
-        if (helpText) {
-            const help = document.createElement("small");
-            help.style.color = "#aaa";
-            help.textContent = helpText;
-            group.appendChild(help);
-        }
+        const help = document.createElement("small");
+        help.id = `${input.id}-help`;
+        help.style.color = "#aaa";
+        help.textContent = helpText;
+        input.setAttribute("aria-describedby", help.id);
+        group.appendChild(help);
         return group;
     }
 
@@ -746,16 +810,19 @@
         intervalInput.min = "1000";
 
         content.appendChild(createField(
+            "server-url",
             "WebSocket Server URL",
             urlInput,
             "Use ws://127.0.0.1:9090 if the server runs on this PC, or wss://SERVER_IP:9090 (or wss://your-domain) for a server on another device."
         ));
         content.appendChild(createField(
+            "api-key",
             "API Key / Secret Token (Optional)",
             keyInput,
             "Must match the API key of the server. Sent with every message and required for incoming commands."
         ));
         content.appendChild(createField(
+            "reconnect-interval",
             "Reconnect Interval (ms)",
             intervalInput,
             "Initial delay before reconnecting (minimum 1000). Doubles after each failed attempt, up to 30 seconds."
@@ -777,7 +844,7 @@
             const newInterval = intervalInput.value.trim();
 
             if (newUrl && !isWebSocketUrl(newUrl)) {
-                Spicetify.showNotification("Invalid server URL. It must start with ws:// or wss://", true);
+                notify("Invalid server URL. It must start with ws:// or wss://", true);
                 return;
             }
 
@@ -786,7 +853,7 @@
             if (newInterval) Spicetify.LocalStorage.set(STORAGE_KEYS.RECONNECT_INTERVAL, newInterval);
 
             Spicetify.PopupModal.hide();
-            Spicetify.showNotification("Settings saved! Reconnecting...");
+            notify("Settings saved! Reconnecting...");
             // Close the current connection so a changed URL takes effect immediately.
             reconnectNow();
         };

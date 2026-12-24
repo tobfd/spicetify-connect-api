@@ -55,9 +55,9 @@ class FakeWebSocket {
         await new Promise((resolve) => setImmediate(resolve));
     }
 
-    serverClose() {
+    serverClose(code = 1006) {
         this.readyState = FakeWebSocket.CLOSED;
-        this.onclose?.({ code: 1006 });
+        this.onclose?.({ code });
     }
 }
 
@@ -65,9 +65,13 @@ function createElement(tagName) {
     return {
         tagName,
         style: {},
+        attributes: {},
         children: [],
         textContent: "",
         value: "",
+        setAttribute(name, value) {
+            this.attributes[name] = String(value);
+        },
         appendChild(child) {
             this.children.push(child);
             return child;
@@ -84,7 +88,7 @@ function findAll(node, predicate, found = []) {
     return found;
 }
 
-function loadExtension({ playerData = null, settings = {} } = {}) {
+function loadExtension({ playerData = null, settings = {}, ready = true, notifications: canNotify = true } = {}) {
     FakeWebSocket.instances = [];
     schemaErrors.length = 0;
     const calls = [];
@@ -95,13 +99,29 @@ function loadExtension({ playerData = null, settings = {} } = {}) {
         "spicetify-connect-api:api_key": "secret",
         ...settings
     }));
+    const updateListeners = [];
     const player = {
+        // Until Spotify has created its player, all getters throw like the real ones.
+        ready,
         volume: 0.42,
         heart: true,
         repeat: 0,
         shuffle: false,
-        progress: 5000,
-        playUriError: null
+        paused: false,
+        playUriError: null,
+        seekError: null,
+        position: { ms: 5000, at: Date.now() },
+        // Like Spicetify, the position advances with the clock while playing.
+        get progress() {
+            return this.position.ms + (this.paused ? 0 : Date.now() - this.position.at);
+        },
+        set progress(ms) {
+            this.position = { ms, at: Date.now() };
+        }
+    };
+    const get = (read) => () => {
+        if (!player.ready) throw new TypeError("Cannot read properties of undefined (reading '_state')");
+        return read();
     };
     const record = (name) => (...args) => calls.push({ name, args });
     const ui = { menuCallback: null, modal: null };
@@ -120,14 +140,23 @@ function loadExtension({ playerData = null, settings = {} } = {}) {
             setShuffle: record("setShuffle"),
             setMute: record("setMute"),
             setHeart: (value) => { player.heart = value; calls.push({ name: "setHeart", args: [value] }); },
-            getHeart: () => player.heart,
+            getHeart: get(() => {
+                // The real getter throws for items without metadata.
+                if (player.heart === undefined) throw new TypeError("metadata is undefined");
+                return player.heart;
+            }),
             // Spicetify defines "muted" as volume 0.
-            getMute: () => player.volume === 0,
-            getProgress: () => player.progress,
-            getVolume: () => player.volume,
-            isPlaying: () => true,
-            getShuffle: () => player.shuffle,
-            getRepeat: () => player.repeat,
+            getMute: get(() => player.volume === 0),
+            getProgress: get(() => player.progress),
+            getVolume: get(() => player.volume),
+            isPlaying: get(() => !player.paused),
+            getShuffle: get(() => player.shuffle),
+            getRepeat: get(() => player.repeat),
+            origin: {
+                _events: {
+                    addListener: (type, callback) => { if (type === "update") updateListeners.push(callback); }
+                }
+            },
             playUri: async (uri) => {
                 calls.push({ name: "playUri", args: [uri] });
                 if (player.playUriError) throw new Error(player.playUriError);
@@ -137,7 +166,12 @@ function loadExtension({ playerData = null, settings = {} } = {}) {
             }
         },
         Platform: {
-            PlayerAPI: { seekTo: async (ms) => calls.push({ name: "PlayerAPI.seekTo", args: [ms] }) }
+            PlayerAPI: {
+                seekTo: async (ms) => {
+                    calls.push({ name: "PlayerAPI.seekTo", args: [ms] });
+                    if (player.seekError) throw new Error(player.seekError);
+                }
+            }
         },
         LocalStorage: {
             get: (key) => (storage.has(key) ? storage.get(key) : null),
@@ -153,7 +187,8 @@ function loadExtension({ playerData = null, settings = {} } = {}) {
             display: ({ content }) => { ui.modal = content; },
             hide: () => { ui.modal = null; }
         },
-        showNotification: (text, isError = false) => notifications.push({ text, isError }),
+        // Resolved late by Spicetify, so it can be missing when the extension connects.
+        showNotification: canNotify ? (text, isError = false) => notifications.push({ text, isError }) : undefined,
         React: {},
         ReactDOM: {},
         URI: {}
@@ -192,6 +227,11 @@ function loadExtension({ playerData = null, settings = {} } = {}) {
         ui,
         sockets: FakeWebSocket.instances,
         latestSocket: () => FakeWebSocket.instances.at(-1),
+        // Spotify's own "update" event, fired synchronously on every state change.
+        update: async () => {
+            updateListeners.forEach((callback) => callback({ data: playerData ?? {} }));
+            await new Promise((resolve) => setImmediate(resolve));
+        },
         callsOf: (name) => calls.filter((c) => c.name === name).map((c) => c.args),
         findAll,
         dispose: () => {

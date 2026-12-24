@@ -15,7 +15,7 @@ A lightweight, feature-rich JavaScript extension for Spicetify that acts as a re
 - **Native Settings UI**: Access configuration settings directly inside Spotify by clicking your **Profile Picture**.
 - **API Key Authentication**: Optional security token support to protect incoming commands and authenticate outgoing push events.
 - **WSS / Secure Connections**: Full support for encrypted `wss://` connections for remote setups or local SSL environments.
-- **Automatic Reconnection**: Reconnects automatically with exponential backoff (doubling up to 30 seconds) if the server drops or restarts.
+- **Automatic Reconnection**: Reconnects automatically with exponential backoff (doubling up to 30 seconds) if the server drops or restarts. If the server rejects the API key, a notification in Spotify tells you.
 - **Real-Time Push Events**: Emits instant WebSocket events on player state changes:
     - `InitialState`: Dispatched immediately upon WebSocket connection.
     - `SongChanged`: Triggered on track changes.
@@ -23,7 +23,7 @@ A lightweight, feature-rich JavaScript extension for Spicetify that acts as a re
     - `VolumeChanged`: Triggered on volume adjustments (uses trailing debounce to avoid network spam).
     - `RepeatChanged`: Triggered when repeat mode is changed.
     - `ShuffleChanged`: Triggered when shuffle mode is toggled.
-    - `SeekChanged`: Triggered when manually seeking or scrubbing through a track.
+    - `SeekChanged`: Triggered when seeking or scrubbing through a track, also while paused.
     - `HeartChanged`: Triggered when a track is saved to or removed from Liked Songs.
     - `BufferingChanged`: Triggered when Spotify finishes buffering (for example shortly after a song change or seek).
     - `Ping`: Triggered periodically every 30 seconds as a heartbeat.

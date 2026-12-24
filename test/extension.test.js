@@ -406,3 +406,18 @@ test("every settings field has a label and a description", () => {
         assert.ok(helps.some((help) => help.id === input.attributes["aria-describedby"]));
     }
 });
+
+test("the settings use the colors of the active theme", () => {
+    connected();
+    ext.ui.menuCallback();
+
+    const colored = ext.findAll(ext.ui.modal, (n) => n.style.color || n.style.background || n.style.border);
+    assert.ok(colored.length > 0);
+    for (const { tagName, style } of colored) {
+        for (const property of ["color", "background", "border"]) {
+            const value = style[property];
+            // Fixed colors are only allowed as a fallback inside var().
+            assert.doesNotMatch((value || "").replace(/var\(--spice-[a-z-]+, #[0-9a-f]+\)/g, ""), /#/, `${tagName} ${property}: ${value}`);
+        }
+    }
+});

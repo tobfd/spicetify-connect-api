@@ -755,6 +755,16 @@
     // 7. UI SETTINGS INTEGRATION (PROFILE MENU)
     // -------------------------------------------------------------------------
 
+    // CSS variables of the active Spicetify theme, so the settings are readable in
+    // light themes too. The fallbacks are Spicetify's default colors.
+    const THEME = {
+        TEXT: "var(--spice-text, #ffffff)",
+        SUBTEXT: "var(--spice-subtext, #b3b3b3)",
+        BACKGROUND: "var(--spice-main, #121212)",
+        BORDER: "var(--spice-button-disabled, #535353)",
+        BUTTON: "var(--spice-button, #1db954)"
+    };
+
     function createField(id, labelText, input, helpText) {
         const group = document.createElement("div");
 
@@ -770,16 +780,16 @@
         input.style.width = "100%";
         input.style.padding = "8px";
         input.style.borderRadius = "4px";
-        input.style.border = "1px solid #444";
-        input.style.background = "#222";
-        input.style.color = "#fff";
+        input.style.border = `1px solid ${THEME.BORDER}`;
+        input.style.background = THEME.BACKGROUND;
+        input.style.color = THEME.TEXT;
 
         group.appendChild(label);
         group.appendChild(input);
 
         const help = document.createElement("small");
         help.id = `${input.id}-help`;
-        help.style.color = "#aaa";
+        help.style.color = THEME.SUBTEXT;
         help.textContent = helpText;
         input.setAttribute("aria-describedby", help.id);
         group.appendChild(help);
@@ -833,8 +843,8 @@
         saveBtn.style.padding = "10px";
         saveBtn.style.borderRadius = "20px";
         saveBtn.style.border = "none";
-        saveBtn.style.background = "#1db954";
-        saveBtn.style.color = "#000";
+        saveBtn.style.background = THEME.BUTTON;
+        saveBtn.style.color = THEME.BACKGROUND;
         saveBtn.style.fontWeight = "bold";
         saveBtn.style.cursor = "pointer";
         saveBtn.style.marginTop = "10px";
@@ -862,7 +872,7 @@
         const version = document.createElement("div");
         version.style.textAlign = "right";
         version.style.fontSize = "11px";
-        version.style.color = "#666";
+        version.style.color = THEME.SUBTEXT;
         version.style.marginTop = "5px";
         version.textContent = `Installed Version: v${APP_VERSION}`;
         content.appendChild(version);

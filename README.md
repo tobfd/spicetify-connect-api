@@ -71,6 +71,19 @@ spicetify config extensions spicetify-connect-api.js
 spicetify apply
 ```
 
+Use only one of the two methods. If the extension is installed twice, both copies connect and replace each other's connection.
+
+### Removal
+
+- **Marketplace**: Open the **Installed** tab and uninstall the extension.
+- **Manual installation**: Add a `-` after the file name, then apply. You can delete the file afterwards.
+```bash
+spicetify config extensions spicetify-connect-api.js-
+```
+```bash
+spicetify apply
+```
+
 ---
 
 ## 🐍 Recommended Python Library
